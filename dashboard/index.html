@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — every pre-token protocol, ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Token Launch Radar</h1>
+  <p class="sub" id="meta">Loading the board…</p>
+</header>
+<section class="method">
+  <h2>How the implied value is derived</h2>
+  <p>Protocols that already trade reveal what the market pays for one dollar of TVL in their
+  category: <strong>ratio = market cap / TVL</strong>. This page's program takes the <strong>median ratio inside
+  each category, computed from the snapshot itself</strong> (the table of medians is below the board) — no multiple
+  is hardcoded and no protocol name is special-cased. A pre-token protocol is then valued as
+  <strong>TVL × its category median</strong>, adjusted by maturity (years operated with no token, saturating at five),
+  momentum (7-day TVL change, clamped so one hot week cannot dominate) and breadth (number of chains).
+  Protocols whose token already trades are excluded from the board and listed separately, and so are
+  products that record no token but are a wrapped, bridged or staked form of one that does, a later
+  version of another protocol, or an exchange's own product — the board below ranks only launches
+  that would be a protocol's own. The separation is visible, not just claimed.</p>
+</section>
+<section class="controls">
+  <input id="q" type="search" placeholder="Search name or slug">
+  <select id="cat"><option value="">All categories</option></select>
+  <select id="chain"><option value="">All chains</option></select>
+  <select id="wl"><option value="">Whole board</option><option value="1">Watchlist only</option></select>
+  <span id="count"></span>
+</section>
+<main>
+  <table id="board">
+    <thead><tr>
+      <th data-k="rank">#</th><th data-k="name">Protocol</th><th data-k="implied_value_usd">Implied value</th>
+      <th data-k="tvl_usd">TVL</th><th data-k="change_7d">7d %</th><th data-k="age_days">Tokenless</th>
+      <th data-k="category">Category</th><th>Chains</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+  <article id="detail" hidden></article>
+</main>
+<section class="method" id="medians"></section>
+<footer><p>Data: DefiLlama snapshot sealed by the house. Implied values are this radar's own claim, derived as above — not a prediction that a token will be issued.</p></footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

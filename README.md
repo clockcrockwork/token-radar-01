@@ -1,0 +1,55 @@
+# Token Launch Radar
+
+![Node](https://img.shields.io/badge/node-22-green)
+![License](https://img.shields.io/badge/license-MIT-blue)
+[![make.fun bounty](https://img.shields.io/badge/make.fun-token--radar--01-orange)](https://make.fun/bounty/token-radar-01)
+
+An entry for the make.fun bounty **[Build the best token launch radar](https://make.fun/bounty/token-radar-01)**.
+
+The radar scans the sealed DefiLlama snapshot (758 protocols), separates out the
+416 whose token already trades and the 144 that are wrapped, bridged, versioned
+or exchange products of one, and ranks the remaining **198 pre-token protocols**
+by an implied launch value — with a concrete farm plan for every row.
+
+## The model
+
+No multiple is hardcoded and no protocol name is special-cased. Protocols that
+already trade reveal what the market pays for a dollar of TVL in their category
+(`mcap / TVL`); the program takes the **median of that ratio per category,
+computed from the snapshot itself at run time**, and values a pre-token protocol as
+
+```
+implied = TVL × category median × maturity × momentum × breadth
+```
+
+- **maturity** — years operated with no token (log-saturating at five years)
+- **momentum** — 7-day TVL change, clamped so one hot week cannot dominate
+- **breadth** — number of chains, capped at five extra
+
+Farm steps are generated per protocol from its category playbook plus its own
+chain, TVL band and tokenless age, and every step carries a cost or a time budget.
+
+## Run it
+
+Node 22, standard library only, no network, deterministic (same snapshot, same bytes):
+
+```sh
+mkdir -p out
+MAKEFUN_OUTPUT_DIR=out node main.ts --input <path-to-snapshot.json>
+```
+
+This writes `board.json`, `data.js`, `dashboard/`, `screenshots/` and
+`dossier.json` to the output directory. Open `dashboard/index.html` from the
+output directory to use the board: sortable columns, category / chain /
+watchlist filters, and a detail view per protocol showing the model's
+arithmetic and the full farm plan.
+
+## Layout
+
+- `main.ts` — entry point: snapshot in, board + dashboard + dossier out
+- `lib/model.ts` — the value model, calibration, farm-plan generation, gate self-check
+- `dashboard/` — the page the judge reads (hand-written HTML/CSS/JS, no framework)
+- `screenshots/` — the board, a detail view and a filtered view, captured from the real page
+- `vendor/makefun-board.ts` — make.fun's dossier library, vendored per the kit's instructions
+
+MIT licensed — see `LICENSE`.
