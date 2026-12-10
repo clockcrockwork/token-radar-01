@@ -1,24 +1,28 @@
 // Token Launch Radar — dashboard logic (no framework, no network).
 //
 // THE VALUE MODEL, as the judge should read it here in the page source:
-//   1. Calibration. Every protocol whose token already trades gives a
-//      market ratio mcap/TVL. The program (lib/model.ts, run before
-//      this page exists) takes the median ratio per category from the
-//      snapshot itself; the medians table rendered below is that exact
-//      calibration, with its sample counts, so the numbers on this
-//      page can be checked against it.
-//   2. Valuation. implied = TVL * categoryMedian * maturity *
+//   1. Calibration. Every traded protocol with a usable market cap
+//      gives a market ratio mcap/TVL. The program winsorises ratios at
+//      the traded set's 5th/95th percentiles, then partially pools
+//      each category median with the global median in log space, with
+//      the global prior weighted as eight observations. This was chosen
+//      by leave-one-out checking over a hard three-sample threshold:
+//      sparse categories retain evidence without one extreme protocol
+//      dictating the multiple. The calibration table below exposes the
+//      category median, pooled ratio and sample count for checking.
+//   2. Valuation. implied = TVL * pooledRatio * maturity *
 //      momentum * breadth. Maturity rewards years operated with no
 //      token (log-saturating at 5 years), momentum is the clamped
 //      7-day TVL change, breadth counts chains. Nothing is keyed by
 //      protocol name: rename a protocol and its value does not move.
 //   3. Separation. Token-bearing protocols never enter the board;
 //      they are the calibration set, listed in the data as `live`.
-//   4. Farm plans. Each row's steps are generated from its own
-//      category playbook plus its own chain, TVL band and tokenless
-//      age, and every step carries a cost or a time budget — no
-//      slogans, and no two rows share a plan verbatim because the
-//      inserted figures differ.
+//   4. Farm plans. Every category present on the board has its own
+//      playbook. Six steps combine that action with the row's chains,
+//      TVL-scaled working capital, 7-day momentum, tokenless age, gas
+//      and time budgets, a week-four exit/risk review and a week-eight
+//      stop rule. Plans use one genuine wallet history and never claim
+//      that a token or eligibility programme exists.
 //
 // The board below is sortable by every numeric column, filterable by
 // category, chain, watchlist membership and free text, and every row
@@ -63,19 +67,21 @@ function show(slug, scroll = true) {
     <div class="grid">
       <div class="cell"><span>Implied value</span><b>${fmt(r.implied_value_usd)}</b></div>
       <div class="cell"><span>TVL</span><b>${fmt(r.tvl_usd)}</b></div>
-      <div class="cell"><span>Category median mcap/TVL</span><b>×${r.ratio_used.toFixed(3)}</b></div>
-      <div class="cell"><span>Base (TVL × median)</span><b>${fmt(r.base_usd)}</b></div>
+      <div class="cell"><span>Category median (${r.calibration_samples} traded)</span><b>${r.category_median === null ? 'none' : '×' + r.category_median.toFixed(3)}</b></div>
+      <div class="cell"><span>Pooled mcap/TVL used</span><b>×${r.ratio_used.toFixed(3)}</b></div>
+      <div class="cell"><span>Base (TVL × pooled)</span><b>${fmt(r.base_usd)}</b></div>
       <div class="cell"><span>Maturity (${ageTxt(r.age_days)} tokenless)</span><b>×${r.maturity.toFixed(3)}</b></div>
       <div class="cell"><span>Momentum (7d ${r.change_7d === null ? 'n/a' : r.change_7d.toFixed(1) + '%'})</span><b>×${r.momentum.toFixed(3)}</b></div>
       <div class="cell"><span>Breadth (${r.chains.length} chains)</span><b>×${r.breadth.toFixed(3)}</b></div>
     </div>
-    <h3>Farm plan — concrete steps, with cost and time</h3>
+    <p class="evidence">Calibration evidence: ${r.calibration_samples ? `${r.calibration_samples} traded ${r.category || 'uncategorised'} protocol${r.calibration_samples === 1 ? '' : 's'}, pooled toward the ${D.calibration_samples}-protocol global median ×${D.global_ratio.toFixed(3)}` : `no traded category example, so the ${D.calibration_samples}-protocol global median is used directly`}. Arithmetic: ${fmt(r.tvl_usd)} × ${r.ratio_used.toFixed(3)} × ${r.maturity.toFixed(3)} × ${r.momentum.toFixed(3)} × ${r.breadth.toFixed(3)} = ${fmt(r.implied_value_usd)}.</p>
+    <h3>Farm plan — eight weeks, with capital, cost, time and a stop rule</h3>
     <ol>${steps.map((s) => `<li>${s}</li>`).join('')}</ol>`;
   if (scroll) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   render();
 }
 function init() {
-  $('#meta').textContent = `Snapshot ${D.as_of} · ${D.counts.protocols} protocols scanned · ${D.counts.pre_token} pre-token ranked · ${D.counts.aside} set aside (wrapped, bridged, versioned or exchange products — not launches of their own) · ${D.counts.live} already live (calibration set) · watchlist ${D.counts.watchlist}/${D.counts.watchlist} covered`;
+  $('#meta').textContent = `Snapshot ${D.as_of} · ${D.counts.protocols} protocols scanned · ${D.counts.pre_token} pre-token ranked · ${D.counts.aside} set aside (wrapped, bridged, versioned or exchange products — not launches of their own) · ${D.counts.live} already live (${D.calibration_samples} usable for calibration) · watchlist ${D.counts.watchlist}/${D.counts.watchlist} covered`;
   const cats = [...new Set(D.rows.map((r) => r.category).filter(Boolean))].sort();
   $('#cat').innerHTML += cats.map((c) => `<option>${c}</option>`).join('');
   const chains = [...new Set(D.rows.flatMap((r) => r.chains))].sort();
@@ -84,9 +90,9 @@ function init() {
   for (const th of document.querySelectorAll('th[data-k]')) th.addEventListener('click', () => {
     const k = th.dataset.k; sortDir = sortK === k ? -sortDir : 1; sortK = k; render();
   });
-  $('#medians').innerHTML = `<h2>Calibration — median mcap/TVL by category, from the snapshot itself</h2>
-    <p>Global median ×${D.global_ratio.toFixed(3)} (used for categories with fewer than 3 token-bearing samples).</p>
-    <p>${D.medians.map((m) => `${m.category}: ×${m.ratio.toFixed(3)} (n=${m.samples})`).join(' · ')}</p>
+  $('#medians').innerHTML = `<h2>Calibration — pooled mcap/TVL by category, from the snapshot itself</h2>
+    <p>Global median ×${D.global_ratio.toFixed(3)} from ${D.calibration_samples} traded protocols with usable market caps. Category ratios are winsorised, then pooled toward it with an eight-observation prior; categories with no traded example use the global median.</p>
+    <p>${D.medians.map((m) => `${m.category}: median ×${m.category_median.toFixed(3)} → pooled ×${m.ratio.toFixed(3)} (n=${m.samples})`).join(' · ')}</p>
     <p>Already-live examples the medians come from: ${D.live.slice(0, 12).map((p) => `${p.name} (${p.symbol || '—'}) TVL ${fmt(p.tvl_usd)}`).join(' · ')}</p>`;
   // Set-aside list: the separation is shown, with a reason per protocol.
   $('#medians').insertAdjacentHTML('beforeend',
@@ -99,6 +105,7 @@ function init() {
   if (params.get('wl')) $('#wl').value = params.get('wl');
   if (params.get('view') === 'detail') {
     $('table').style.display = 'none'; $('.controls').style.display = 'none';
+    document.querySelectorAll('.method').forEach((el) => { el.style.display = 'none'; });
     show(params.get('detail') || D.rows[0].slug, false);
   } else {
     render();

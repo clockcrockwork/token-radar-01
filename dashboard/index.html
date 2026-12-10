@@ -13,16 +13,15 @@
 </header>
 <section class="method">
   <h2>How the implied value is derived</h2>
-  <p>Protocols that already trade reveal what the market pays for one dollar of TVL in their
-  category: <strong>ratio = market cap / TVL</strong>. This page's program takes the <strong>median ratio inside
-  each category, computed from the snapshot itself</strong> (the table of medians is below the board) — no multiple
-  is hardcoded and no protocol name is special-cased. A pre-token protocol is then valued as
-  <strong>TVL × its category median</strong>, adjusted by maturity (years operated with no token, saturating at five),
-  momentum (7-day TVL change, clamped so one hot week cannot dominate) and breadth (number of chains).
-  Protocols whose token already trades are excluded from the board and listed separately, and so are
-  products that record no token but are a wrapped, bridged or staked form of one that does, a later
-  version of another protocol, or an exchange's own product — the board below ranks only launches
-  that would be a protocol's own. The separation is visible, not just claimed.</p>
+  <p>Traded protocols reveal what the market pays for one dollar of TVL:
+  <strong>ratio = market cap / TVL</strong>. The program winsorises those snapshot ratios at their own
+  5th/95th percentiles, then <strong>partially pools each category median with the global median</strong>
+  in log space (global evidence = eight observations), so one traded example informs a category without
+  dictating it. No multiple is hardcoded and no name is special-cased. Value is
+  <strong>TVL × pooled ratio × maturity × momentum × breadth</strong>: tokenless years saturating at five,
+  clamped 7-day TVL change, and chain count. Every detail view shows the category median, sample count,
+  pooled ratio and full arithmetic. Traded protocols, plus wrapped/bridged/staked products, later versions
+  and exchange products, are separated below rather than ranked as launches of their own.</p>
 </section>
 <section class="controls">
   <input id="q" type="search" placeholder="Search name or slug">

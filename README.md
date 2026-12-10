@@ -15,21 +15,24 @@ by an implied launch value — with a concrete farm plan for every row.
 
 ## The model
 
-No multiple is hardcoded and no protocol name is special-cased. Protocols that
-already trade reveal what the market pays for a dollar of TVL in their category
-(`mcap / TVL`); the program takes the **median of that ratio per category,
-computed from the snapshot itself at run time**, and values a pre-token protocol as
+No multiple is hardcoded and no protocol name is special-cased. Traded protocols
+with usable market caps reveal what the market pays for a dollar of TVL
+(`mcap / TVL`); the program winsorises those snapshot ratios at their 5th/95th
+percentiles and **partially pools each category median with the global median**
+in log space, so sparse categories retain evidence without one extreme example
+dictating the multiple. It then values a pre-token protocol as
 
 ```
-implied = TVL × category median × maturity × momentum × breadth
+implied = TVL × pooled ratio × maturity × momentum × breadth
 ```
 
 - **maturity** — years operated with no token (log-saturating at five years)
 - **momentum** — 7-day TVL change, clamped so one hot week cannot dominate
 - **breadth** — number of chains, capped at five extra
 
-Farm steps are generated per protocol from its category playbook plus its own
-chain, TVL band and tokenless age, and every step carries a cost or a time budget.
+Every category on the board has its own playbook. Each six-step, eight-week plan
+uses the protocol's chains, TVL-scaled working capital, momentum and tokenless
+age, with gas/time budgets, a week-four risk review and a week-eight stop rule.
 
 ## Run it
 
