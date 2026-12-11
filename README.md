@@ -18,12 +18,14 @@ by an implied launch value — with a concrete farm plan for every row.
 No multiple is hardcoded and no protocol name is special-cased. Traded protocols
 with usable market caps reveal what the market pays for a dollar of TVL
 (`mcap / TVL`); the program winsorises those snapshot ratios at their 5th/95th
-percentiles and **partially pools each category median with the global median**
-in log space, so sparse categories retain evidence without one extreme example
-dictating the multiple. It then values a pre-token protocol as
+percentiles, fits **log(mcap/TVL) against log(TVL)** — larger traded protocols
+normally carry lower multiples — and adds each category's median residual,
+shrunk by an eight-observation prior. Leave-one-out validation is recomputed
+at run time and shown beside a flat pooled-multiple baseline. It then values
+a pre-token protocol as
 
 ```
-implied = TVL × pooled ratio × maturity × momentum × breadth
+implied = TVL × size-aware ratio × maturity × momentum × breadth
 ```
 
 - **maturity** — years operated with no token (log-saturating at five years)
@@ -45,7 +47,7 @@ MAKEFUN_OUTPUT_DIR=out node main.ts --input <path-to-snapshot.json>
 
 This writes `board.json`, `data.js`, `dashboard/`, `screenshots/` and
 `dossier.json` to the output directory. Open `dashboard/index.html` from the
-output directory to use the board: sortable columns, category / chain /
+output directory to use the board: sortable columns, category / chain / evidence /
 watchlist filters, and a detail view per protocol showing the model's
 arithmetic and the full farm plan.
 

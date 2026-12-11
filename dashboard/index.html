@@ -13,29 +13,28 @@
 </header>
 <section class="method">
   <h2>How the implied value is derived</h2>
-  <p>Traded protocols reveal what the market pays for one dollar of TVL:
-  <strong>ratio = market cap / TVL</strong>. The program winsorises those snapshot ratios at their own
-  5th/95th percentiles, then <strong>partially pools each category median with the global median</strong>
-  in log space (global evidence = eight observations), so one traded example informs a category without
-  dictating it. No multiple is hardcoded and no name is special-cased. Value is
-  <strong>TVL × pooled ratio × maturity × momentum × breadth</strong>: tokenless years saturating at five,
-  clamped 7-day TVL change, and chain count. Every detail view shows the category median, sample count,
-  pooled ratio and full arithmetic. Traded protocols, plus wrapped/bridged/staked products, later versions
-  and exchange products, are separated below rather than ranked as launches of their own.</p>
+  <p>A flat mcap/TVL multiple overvalues giants: in this snapshot, larger traded protocols
+  normally carry fewer market-cap dollars per TVL dollar. The radar fits that
+  <strong>size elasticity from traded protocols</strong>, adds a shrunken category residual, then applies
+  tokenless maturity, clamped 7-day momentum and chain breadth. No multiple is hardcoded and no name is
+  special-cased. <span id="validation"></span> Every detail view exposes the market line, category evidence,
+  nearest traded comparables and full arithmetic.</p>
 </section>
 <section class="controls">
   <input id="q" type="search" placeholder="Search name or slug">
   <select id="cat"><option value="">All categories</option></select>
   <select id="chain"><option value="">All chains</option></select>
   <select id="wl"><option value="">Whole board</option><option value="1">Watchlist only</option></select>
+  <select id="evidence"><option value="">All evidence</option><option value="3">3+ traded peers</option><option value="1">Any category peer</option><option value="0">Market line only</option></select>
   <span id="count"></span>
 </section>
+<p id="insight" hidden></p>
 <main>
   <table id="board">
     <thead><tr>
       <th data-k="rank">#</th><th data-k="name">Protocol</th><th data-k="implied_value_usd">Implied value</th>
       <th data-k="tvl_usd">TVL</th><th data-k="change_7d">7d %</th><th data-k="age_days">Tokenless</th>
-      <th data-k="category">Category</th><th>Chains</th>
+      <th data-k="category">Category</th><th data-k="calibration_samples">Peers</th><th>Chains</th>
     </tr></thead>
     <tbody></tbody>
   </table>

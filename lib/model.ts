@@ -1,19 +1,21 @@
-// Token Launch Radar — value model (v2: pooled calibration, complete farm plans)
+// Token Launch Radar — value model (v3: size-aware calibration)
 //
 // THE MODEL, in one paragraph. Every protocol that already has a token
 // and a usable market cap reveals what the market pays for a dollar of
-// TVL: ratio = mcap_usd / tvl_usd. Ratios are winsorised at the traded
-// set's own 5th and 95th percentiles, then each category median is
-// PARTIALLY POOLED with the global median in log space, with the global
-// evidence weighted as eight observations. A category with one traded
-// example therefore moves the estimate, but cannot dictate it; a
-// category with none uses the global median. This replaced v1's hard
-// three-sample threshold after leave-one-out checking on the traded set
-// showed the threshold discarded useful evidence and made the label
-// "category median" false for fallback rows. No category multiple is
-// written down in this file, and no protocol name is special-cased.
-// A pre-token protocol's base value is then
-//   base = tvl_usd * pooledRatio(its category)
+// TVL: ratio = mcap_usd / tvl_usd. The traded set also reveals the
+// mistake in a flat category multiple: large protocols normally trade
+// at fewer market-cap dollars per TVL dollar than small ones. The
+// program therefore winsorises ratios at the traded set's own 5th/95th
+// percentiles, fits log(ratio) against log(TVL), centres that market
+// line robustly with the median residual, and only then adds each
+// category's median residual, shrunk by an eight-observation prior.
+// One traded example can move its category, but cannot dictate it; a
+// category with none stays on the market line. Leave-one-out checking
+// is recomputed from the snapshot at run time and shown in the page,
+// against the flat pooled-category model it replaced. No multiple,
+// elasticity or category adjustment is written down in this file, and
+// no protocol name is special-cased. A pre-token protocol's base is
+//   base = tvl_usd * sizeAwareRatio(its TVL, its category)
 // adjusted by three factors that also come only from its own row:
 //   maturity  — how long it has operated with no token (listed_at to
 //               the snapshot's as_of date). Longer without a token
@@ -58,17 +60,23 @@ export interface Row {
   slug: string; name: string; rank: number; implied_value_usd: number; farm_steps: string[];
   // extra keys the gate allows, used by the dashboard's detail view
   category: string | null; chains: string[]; tvl_usd: number; change_7d: number | null;
-  age_days: number | null; ratio_used: number; category_median: number | null;
+  age_days: number | null; ratio_used: number; market_ratio: number;
+  category_adjustment: number; category_median: number | null;
   calibration_samples: number; base_usd: number;
+  comparables: { name: string; category: string | null; tvl_usd: number; mcap_usd: number; ratio: number }[];
   maturity: number; momentum: number; breadth: number; watchlist: boolean;
+  plan: { capital_low: number; capital_high: number; fees_low: number; fees_high: number; minutes: number; sessions: number };
 }
 export interface RadarData {
   as_of: string; source: string; floor_usd: number;
   rows: Omit<Row, 'farm_steps'>[]; steps: string[][];
   live: { slug: string; name: string; symbol: string | null; tvl_usd: number; mcap_usd: number | null; ratio: number | null }[];
   aside: { slug: string; name: string; category: string | null; tvl_usd: number; reason: string }[];
-  medians: { category: string; ratio: number; category_median: number; samples: number }[];
+  medians: { category: string; adjustment: number; category_median: number; samples: number }[];
   global_ratio: number; calibration_samples: number;
+  elasticity: number; centre_tvl_usd: number; centre_ratio: number;
+  validation: { size_aware_median_log_error: number; flat_median_log_error: number;
+    size_aware_within_3x: number; flat_within_3x: number };
   counts: { protocols: number; pre_token: number; live: number; watchlist: number; aside: number };
 }
 
@@ -107,36 +115,88 @@ export function setAsideReason(p: Proto): string | null {
   return null;
 }
 
-export interface Calibration { ratio: number; categoryMedian: number; samples: number; }
-
-/**
- * Partially pooled mcap/TVL by category, from traded rows only.
- * The snapshot contains extreme ratios, so observations are first
- * winsorised at the traded set's 5th/95th percentiles. The category
- * median and global median are then combined in log space; the global
- * prior has the weight of eight observations. Categories absent from
- * the traded set are not put in the map and use the global median.
- */
-export function calibrate(snapshot: Snapshot): { perCategory: Map<string, Calibration>; globalRatio: number; samples: number } {
-  const byCat = new Map<string, number[]>(); const all: number[] = [];
-  for (const p of snapshot.protocols) {
-    if (isPreToken(p) || !p.mcap_usd || p.tvl_usd <= 0) continue;
-    const r = p.mcap_usd / p.tvl_usd; if (!(r > 0) || !Number.isFinite(r)) continue;
-    all.push(r); const key = p.category ?? 'Uncategorised';
-    byCat.set(key, [...(byCat.get(key) ?? []), r]);
-  }
-  const globalRatio = all.length ? median(all) : 0.5;
-  const lo = all.length ? quantile(all, 0.05) : globalRatio;
-  const hi = all.length ? quantile(all, 0.95) : globalRatio;
-  const perCategory = new Map<string, Calibration>();
-  for (const [k, xs] of byCat) {
-    const categoryMedian = median(xs.map((x) => Math.min(hi, Math.max(lo, x))));
-    const ratio = Math.exp((xs.length * Math.log(categoryMedian) + 8 * Math.log(globalRatio)) / (xs.length + 8));
-    perCategory.set(k, { ratio, categoryMedian, samples: xs.length });
-  }
-  return { perCategory, globalRatio, samples: all.length };
+export interface Calibration { adjustment: number; flatRatio: number; categoryMedian: number; samples: number; }
+export interface FittedCalibration {
+  perCategory: Map<string, Calibration>; globalRatio: number; samples: number;
+  elasticity: number; centreLogTvl: number; intercept: number; traded: Proto[];
 }
 
+function tradedProtocols(protocols: Proto[]): Proto[] {
+  return protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+}
+
+/**
+ * Size-aware mcap/TVL from traded rows only. Extreme ratios are first
+ * winsorised at the traded set's 5th/95th percentiles. A log-log line
+ * then measures how the market multiple changes with TVL; its level is
+ * the median residual, so a few extreme caps do not lift every row.
+ * Category evidence is the median residual from that line, shrunk by
+ * n/(n+8). The flat pooled ratio is retained only as the validation
+ * baseline. Categories absent from the traded set stay on the line.
+ */
+export function fitCalibration(traded: Proto[]): FittedCalibration {
+  const raw = traded.map((p) => p.mcap_usd! / p.tvl_usd);
+  const globalRatio = raw.length ? median(raw) : 0.5;
+  const lo = raw.length ? quantile(raw, 0.05) : globalRatio;
+  const hi = raw.length ? quantile(raw, 0.95) : globalRatio;
+  const xs = traded.map((p) => Math.log(p.tvl_usd));
+  const ys = raw.map((r) => Math.log(Math.min(hi, Math.max(lo, r))));
+  const centreLogTvl = xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : Math.log(50_000_000);
+  const meanY = ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : Math.log(globalRatio);
+  const denominator = xs.reduce((a, x) => a + (x - centreLogTvl) ** 2, 0);
+  const elasticity = denominator ? xs.reduce((a, x, i) => a + (x - centreLogTvl) * (ys[i]! - meanY), 0) / denominator : 0;
+  const intercept = ys.length ? median(ys.map((y, i) => y - elasticity * (xs[i]! - centreLogTvl))) : Math.log(globalRatio);
+  const byCat = new Map<string, number[]>();
+  traded.forEach((p, i) => byCat.set(p.category ?? 'Uncategorised', [...(byCat.get(p.category ?? 'Uncategorised') ?? []), i]));
+  const perCategory = new Map<string, Calibration>();
+  for (const [category, indexes] of byCat) {
+    const categoryMedian = median(indexes.map((i) => Math.exp(ys[i]!)));
+    const residual = median(indexes.map((i) => ys[i]! - intercept - elasticity * (xs[i]! - centreLogTvl)));
+    perCategory.set(category, {
+      adjustment: Math.exp(indexes.length / (indexes.length + 8) * residual),
+      flatRatio: Math.exp((indexes.length * Math.log(categoryMedian) + 8 * Math.log(globalRatio)) / (indexes.length + 8)),
+      categoryMedian, samples: indexes.length,
+    });
+  }
+  return { perCategory, globalRatio, samples: traded.length, elasticity, centreLogTvl, intercept, traded };
+}
+
+export function calibrate(snapshot: Snapshot): FittedCalibration {
+  return fitCalibration(tradedProtocols(snapshot.protocols));
+}
+
+export function ratioFor(fit: FittedCalibration, p: Proto): { ratio: number; marketRatio: number; adjustment: number; calibration?: Calibration } {
+  const calibration = fit.perCategory.get(p.category ?? 'Uncategorised');
+  const marketRatio = Math.exp(fit.intercept + fit.elasticity * (Math.log(p.tvl_usd) - fit.centreLogTvl));
+  const adjustment = calibration?.adjustment ?? 1;
+  return { ratio: marketRatio * adjustment, marketRatio, adjustment, calibration };
+}
+
+/** Honest model check: remove each traded protocol, refit, predict it. */
+export function leaveOneOut(fit: FittedCalibration): RadarData['validation'] {
+  const sizeErrors: number[] = []; const flatErrors: number[] = [];
+  fit.traded.forEach((p, i) => {
+    const train = fitCalibration(fit.traded.filter((_, j) => j !== i));
+    const actual = p.mcap_usd! / p.tvl_usd;
+    sizeErrors.push(Math.abs(Math.log(ratioFor(train, p).ratio / actual)));
+    const flat = train.perCategory.get(p.category ?? 'Uncategorised')?.flatRatio ?? train.globalRatio;
+    flatErrors.push(Math.abs(Math.log(flat / actual)));
+  });
+  const within = (xs: number[]) => xs.filter((x) => x <= Math.log(3)).length / Math.max(1, xs.length);
+  return {
+    size_aware_median_log_error: median(sizeErrors), flat_median_log_error: median(flatErrors),
+    size_aware_within_3x: within(sizeErrors), flat_within_3x: within(flatErrors),
+  };
+}
+
+/** Closest traded evidence by category first, then log-TVL distance. */
+export function comparablesFor(fit: FittedCalibration, p: Proto): Row['comparables'] {
+  const same = fit.traded.filter((x) => (x.category ?? 'Uncategorised') === (p.category ?? 'Uncategorised'));
+  return (same.length ? same : fit.traded)
+    .sort((a, b) => Math.abs(Math.log(a.tvl_usd / p.tvl_usd)) - Math.abs(Math.log(b.tvl_usd / p.tvl_usd)) || (a.slug < b.slug ? -1 : 1))
+    .slice(0, 3)
+    .map((x) => ({ name: x.name, category: x.category, tvl_usd: x.tvl_usd, mcap_usd: x.mcap_usd!, ratio: x.mcap_usd! / x.tvl_usd }));
+}
 export function implied(p: Proto, asOf: string, ratio: number): { value: number; base: number; maturity: number; momentum: number; breadth: number; age: number | null } {
   const age = ageDays(asOf, p.listed_at);
   const base = p.tvl_usd * ratio;
@@ -185,28 +245,61 @@ function playbook(category: string | null): { act: string; venue: string; metric
   }
 }
 
+const feeRange = (chain: string): [number, number] =>
+  chain === 'Ethereum' ? [8, 25] : chain === 'Solana' ? [0.1, 1] : [1, 6];
+
+/** The eight-week budget shown beside every plan; fees are planning
+ * ranges by chain, never presented as a live quote. */
+export function planBudget(p: Proto): Row['plan'] {
+  const [capital_low, capital_high] = p.tvl_usd >= 1e9 ? [300, 750] : p.tvl_usd >= 1e8 ? [200, 500]
+    : p.tvl_usd >= 5e7 ? [150, 350] : p.tvl_usd >= 1e7 ? [75, 250] : [50, 150];
+  const first = feeRange(p.chains[0] ?? 'Ethereum');
+  const second = feeRange(p.chains[1] ?? p.chains[0] ?? 'Ethereum');
+  return { capital_low, capital_high,
+    fees_low: Math.round(7 * first[0] + second[0] + (p.chains.length > 1 ? 2 : 0)),
+    fees_high: Math.round(7 * first[1] + second[1] + (p.chains.length > 1 ? 12 : 0)),
+    minutes: 190, sessions: 8 };
+}
+
+/** What "come back next week" and "stop" mean for this kind of product. */
+function discipline(category: string | null): { follow: string; stop: string } {
+  switch (category) {
+    case 'Dexs': case 'Liquidity Manager': return { follow: 'rebalance only when price leaves the range or fees exceed the gas to claim them', stop: 'liquidity in your pair falls by a third, slippage doubles, or impermanent loss exceeds fees by 5% of capital' };
+    case 'Lending': case 'Uncollateralized Lending': return { follow: 'check utilisation and health factor, then make one small supply, borrow or repayment', stop: 'the health factor approaches liquidation, utilisation blocks withdrawal, or a borrower misses repayment' };
+    case 'CDP': case 'Collateral Markets': case 'CDP Manager': case 'Stablecoin Wrapper': case 'Dual-Token Stablecoin': return { follow: 'record peg, collateral ratio and redemption cost before any adjustment', stop: 'the peg is off by more than 1% for a day, redemption is paused, or the liquidation buffer falls below 35%' };
+    case 'Derivatives': case 'Basis Trading': case 'Interest Rate Derivatives': return { follow: 'keep notional small, record funding and realised cost, and never average into a losing unhedged position', stop: 'funding turns persistently negative, margin terms change, or realised costs reach 5% of capital' };
+    case 'Prediction Market': return { follow: 'add only a market you can explain in one sentence and cap each market at 15% of the budget', stop: 'realised losses reach 10% of capital or resolution rules change after entry' };
+    case 'RWA': case 'CeDeFi': case 'Payments': case 'Crypto Card Issuer': case 'OTC Marketplace': return { follow: 'use the account normally and keep statements, fees and withdrawal times', stop: 'withdrawal takes longer than the stated window, custody terms change, or eligibility is withdrawn' };
+    case 'Chain': case 'Cross Chain Bridge': return { follow: 'use a different live application or route, not repeated empty transfers', stop: 'the bridge pauses, settlement exceeds a day, or the applications you used stop operating' };
+    case 'Insurance': case 'Governance Incentives': case 'Indexes': return { follow: 'read the epoch, cover or rebalance notice and act only when it changes your position', stop: 'terms, constituents or exclusions change materially, or fees exceed the benefit received' };
+    default: return { follow: 'read the latest vault, strategy or operator note, then make one ordinary deposit, harvest or adjustment', stop: 'withdrawals are delayed beyond the stated terms, the strategy changes mandate, or unexplained losses reach 3% of capital' };
+  }
+}
+
 export function farmSteps(p: Proto, age: number | null): string[] {
   const pb = playbook(p.category); const chain = p.chains[0] ?? 'Ethereum';
   const chainsTxt = p.chains.length > 1 ? `${p.chains.slice(0, 3).join(', ')} (${p.chains.length} chains)` : chain;
   const ageTxt = age === null ? 'an unrecorded start date' : age >= 365 ? `${(age / 365).toFixed(1)} years tokenless` : `${age} days tokenless`;
-  const gas = chain === 'Ethereum' ? '$8-$25 in mainnet gas per session' : chain === 'Solana' ? 'under $1 in fees per session' : '$1-$6 in gas per session';
-  const capital = p.tvl_usd >= 1e9 ? '$300-$750' : p.tvl_usd >= 1e8 ? '$200-$500' : p.tvl_usd >= 5e7 ? '$150-$350' : p.tvl_usd >= 1e7 ? '$75-$250' : '$50-$150';
+  const budget = planBudget(p); const rules = discipline(p.category);
+  const fees = feeRange(chain); const gas = `$${fees[0]}-$${fees[1]} in planning fees for that session`;
+  const capital = `$${budget.capital_low}-$${budget.capital_high}`;
   const momentumTxt = p.change_7d === null ? 'the snapshot has no 7-day change, so start at the low end' : p.change_7d < -10 ? `TVL fell ${Math.abs(p.change_7d).toFixed(1)}% in seven days, so use the low end until it stabilises` : p.change_7d > 10 ? `TVL rose ${p.change_7d.toFixed(1)}% in seven days, so split entry over two weeks rather than chase it` : `the 7-day TVL change is ${p.change_7d.toFixed(1)}%, so no urgency premium is justified`;
   const second = p.chains.length > 1
-    ? `In week three, repeat a smaller version on ${p.chains[1]}; the snapshot lists ${chainsTxt}. Budget one bridge fee plus 15 minutes, and keep the same wallet history rather than creating extra identities.`
+    ? `In week three, move 25% of the working capital to ${p.chains[1]} and repeat the core action; the snapshot lists ${chainsTxt}. Budget $2-$12 to bridge, $${feeRange(p.chains[1]!)[0]}-$${feeRange(p.chains[1]!)[1]} there and 15 minutes, keeping one wallet history rather than extra identities.`
     : `The snapshot lists only ${chain}, so do not manufacture breadth: use week three for a second ordinary product action there, budget 15 minutes plus the same session gas, and keep one wallet history.`;
   return [
     `Before funding ${p.name}, spend 15 minutes checking the official contract or account route, withdrawal terms and current fees; then start on ${chain} and ${pb.act}. First session: about 35 minutes and ${gas}.`,
-    `Use ${capital} of working capital in ${pb.venue}, sized to the ${tvlBand(p.tvl_usd)} TVL band (${money(p.tvl_usd)} in the snapshot); ${momentumTxt}. This is capital at risk, not a fee budget, and it should be money you can leave untouched for eight weeks.`,
-    `Run one genuine session a week for eight weeks, 10-20 minutes each, varying the day and action only when the product gives a reason. ${p.name} has run ${ageTxt}; log ${pb.metric}, gas and the wallet balance after every session.`,
+    `Use ${capital} in ${pb.venue}, sized to the ${tvlBand(p.tvl_usd)} TVL band (${money(p.tvl_usd)} in the snapshot); ${momentumTxt}. Deploy 60% first, reserve 25% for week three and 15% for fees or a top-up. This is capital at risk for eight weeks, not spending money.`,
+    `Run eight genuine weekly sessions, about 15 minutes after the first: ${rules.follow}. ${p.name} has run ${ageTxt}; log ${pb.metric}, fees and wallet balance each time. Whole plan: roughly $${budget.fees_low}-$${budget.fees_high} in fees and ${budget.minutes} minutes.`,
     second,
-    `At week four, spend 20 minutes on a risk review: test or price the exit, revoke unused approvals, and stop adding funds if withdrawals, peg, collateral or settlement terms have worsened. Do not use leverage to make the history look larger.`,
-    `At week eight, compare total gas, fees and about 3 hours of time with any announced points, season or eligibility rules. If there is still no concrete programme, withdraw to a $25-$50 residual position or exit completely and move the working capital to the next radar row.`,
+    `At week four, spend 20 minutes pricing a full exit and revoking unused approvals. Stop adding funds if TVL is down 25% from ${money(p.tvl_usd)}, or if ${rules.stop}. Never use leverage to make the history look larger.`,
+    `At week eight, compare actual fees with the $${budget.fees_low}-$${budget.fees_high} budget, ${budget.minutes} minutes spent and any announced points or eligibility rules. With no concrete programme, keep only a $25-$50 residual or exit and move capital to the next radar row.`,
   ];
 }
 
 export function buildBoard(snapshot: Snapshot): { rows: Row[]; data: RadarData } {
-  const { perCategory, globalRatio, samples: calibrationSamples } = calibrate(snapshot);
+  const fit = calibrate(snapshot);
+  const { perCategory, globalRatio, samples: calibrationSamples } = fit;
   const watch = new Set(snapshot.watchlist);
   const aside = snapshot.protocols.filter(isPreToken)
     .map((p) => ({ p, reason: setAsideReason(p) }))
@@ -214,18 +307,19 @@ export function buildBoard(snapshot: Snapshot): { rows: Row[]; data: RadarData }
     .map(({ p, reason }) => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, reason: reason! }))
     .sort((a, b) => b.tvl_usd - a.tvl_usd);
   const scored = snapshot.protocols.filter((p) => isPreToken(p) && setAsideReason(p) === null).map((p) => {
-    const calibration = perCategory.get(p.category ?? 'Uncategorised');
-    const ratio = calibration?.ratio ?? globalRatio;
-    const v = implied(p, snapshot.as_of, ratio);
-    return { p, ratio, calibration, ...v };
+    const evidence = ratioFor(fit, p);
+    const v = implied(p, snapshot.as_of, evidence.ratio);
+    return { p, ...evidence, comparables: comparablesFor(fit, p), ...v };
   }).sort((a, b) => b.value - a.value || (a.p.slug < b.p.slug ? -1 : 1));
   const rows: Row[] = scored.map((s, i) => ({
     slug: s.p.slug, name: s.p.name, rank: i + 1, implied_value_usd: s.value,
     farm_steps: farmSteps(s.p, s.age), category: s.p.category, chains: s.p.chains,
     tvl_usd: s.p.tvl_usd, change_7d: s.p.change_7d, age_days: s.age, ratio_used: s.ratio,
+    market_ratio: s.marketRatio, category_adjustment: s.adjustment,
     category_median: s.calibration?.categoryMedian ?? null, calibration_samples: s.calibration?.samples ?? 0,
+    comparables: s.comparables,
     base_usd: Math.round(s.base), maturity: s.maturity, momentum: s.momentum, breadth: s.breadth,
-    watchlist: watch.has(s.p.slug),
+    watchlist: watch.has(s.p.slug), plan: planBudget(s.p),
   }));
   const live = snapshot.protocols.filter((p) => !isPreToken(p)).map((p) => ({
     slug: p.slug, name: p.name, symbol: p.symbol, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd,
@@ -236,8 +330,10 @@ export function buildBoard(snapshot: Snapshot): { rows: Row[]; data: RadarData }
     rows: rows.map(({ farm_steps, ...rest }) => rest), steps: rows.map((r) => r.farm_steps),
     live: live.slice(0, 60),
     aside,
-    medians: [...perCategory.entries()].map(([category, c]) => ({ category, ratio: c.ratio, category_median: c.categoryMedian, samples: c.samples })).sort((a, b) => b.samples - a.samples || (a.category < b.category ? -1 : 1)),
+    medians: [...perCategory.entries()].map(([category, c]) => ({ category, adjustment: c.adjustment, category_median: c.categoryMedian, samples: c.samples })).sort((a, b) => b.samples - a.samples || (a.category < b.category ? -1 : 1)),
     global_ratio: globalRatio, calibration_samples: calibrationSamples,
+    elasticity: fit.elasticity, centre_tvl_usd: Math.exp(fit.centreLogTvl), centre_ratio: Math.exp(fit.intercept),
+    validation: leaveOneOut(fit),
     counts: { protocols: snapshot.protocols.length, pre_token: rows.length, live: live.length, watchlist: snapshot.watchlist.length, aside: aside.length },
   };
   return { rows, data };
